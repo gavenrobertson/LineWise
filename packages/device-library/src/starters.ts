@@ -143,7 +143,7 @@ export const STARTERS: Starter[] = [
         .dev('PRN1', 'printer', 580, 480)
         .dev('SRV1', 'server', 720, 480)
         .link('INTERNET', 'FW1', 'copper', undefined, 'Gi0/0', undefined, ['203.0.113.2', 30])
-        .link('FW1', 'SW1', 'copper', 'Gi0/1', 'Gi1/1/1', ['192.168.1.1', 24])
+        .link('FW1', 'SW1', 'copper', 'Gi0/1', 'Gi1/0/24', ['192.168.1.1', 24])
         .link('SW1', 'AP1')
         .link('SW1', 'PC1')
         .link('SW1', 'PC2')
@@ -201,7 +201,7 @@ export const STARTERS: Starter[] = [
         .dev('CORE1', 'l3-switch', 330, 280, 'generic/l3-switch-48ge-4sfpplus', '10.0.0.1')
         .dev('CORE2', 'l3-switch', 590, 280, 'generic/l3-switch-48ge-4sfpplus', '10.0.0.2');
       ['ACC1', 'ACC2', 'ACC3'].forEach((h, i) =>
-        b.dev(h, 'l2-switch', 250 + i * 210, 440, 'generic/access-switch-48ge-4sfpplus'),
+        b.dev(h, 'l2-switch', 250 + i * 210, 480, 'generic/access-switch-48ge-4sfpplus', `10.0.0.${21 + i}`),
       );
       b.link('INTERNET', 'FW1')
         .link('FW1', 'CORE1')
@@ -215,8 +215,14 @@ export const STARTERS: Starter[] = [
           `Te1/1/${i + 1}`,
           'Te1/1/2',
         );
+        b.trunk('CORE1', a, '10,20,99').trunk('CORE2', a, '10,20,99');
       });
-      return b.vlan(10, 'USERS').vlan(20, 'VOICE').done();
+      b.trunk('CORE1', 'CORE2', '10,20,99');
+      return b
+        .vlan(10, 'USERS', '10.10.0.0/22')
+        .vlan(20, 'VOICE', '10.20.0.0/22')
+        .vlan(99, 'MGMT', '10.0.0.0/24')
+        .done();
     },
   },
   {

@@ -4,39 +4,58 @@ All notable changes to LineWise are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
-### Added
+## [1.0.0] - 2026-12-11
 
-- A light / dark switch on the toolbar and View → Toggle Dark Mode, which cross-fade between the themes (FR-UX-16).
-- Link labels are readable pills placed where they overlap nothing, with shared facts written once in the middle; hover cards for links, devices, interfaces, subnets and templates; one tooltip style with shortcuts as key caps (FR-UX-04..09).
-- Help in context: "?" popovers on inspector sections, Problems and IPAM, ⓘ explanations on networking fields, a "Why?" for every validation rule, tips, a first-run tour (Help → Take the Tour) and empty states with an action (FR-UX-10..13).
-
-### Changed
-
-- LineWise opens in dark mode. Light and "follow system" are still in Preferences; a theme you already chose is kept (FR-UX-16).
-- Everything that reacts to the pointer shows the hand cursor, including devices, links and connection handles on the canvas, and rows that tint on hover are clickable all over (FR-UX-14).
-- Motion: controls, menus, dialogs, panels and toasts ease in and back out, and canvas hover feedback fades out; nothing animates under reduced motion (FR-UX-01..03, FR-UX-15).
-
-## [1.0.0] - 2026-10-11
-
-Release engineering and documentation (milestone M6). The first stable release.
+The first stable release: release engineering and documentation (milestone M6), the interface polish that followed, and fixes from a review of the networking logic.
 
 ### Added
 
 - App icons, the `.lwise` document icon and installer images are generated from the brand masters by `pnpm --filter @linewise/brand icons`, following the size rules (BRD-02..04).
 - `.lwise` files show the LineWise document icon in Windows Explorer (NSIS and MSI installs) and the macOS Finder (BRD-03, FR-APP-09).
 - The installers carry the brand: NSIS header and sidebar, WiX banner and dialog, and a DMG background (BRD-04).
-- A documentation site (VitePress on GitHub Pages) with a user guide page per topic, the developer guide, the file format and a release checklist; Help → Documentation opens it (DOC-01, DOC-02).
+- A documentation site (VitePress on GitHub Pages) with a user guide page per topic, the developer guide, the file format and a release checklist; Help → Documentation opens it (DOC-01, DOC-02). Its Installing page explains the Windows and macOS warnings for unsigned installers.
 - A DCO sign-off check for contributor pull requests and an importable branch ruleset for `main` (OSS-05, REL-21).
 - Release builds fail if an installer reaches 25 MB, and the native smoke test checks that the idle app uses under 250 MB (NFR-PERF-06).
+- A light / dark switch on the toolbar and View → Toggle Dark Mode, which cross-fade between the themes (FR-UX-16).
+- Link labels are readable pills placed where they overlap nothing, with shared facts written once in the middle; hover cards for links, devices, interfaces, subnets and templates; one tooltip style with shortcuts as key caps (FR-UX-04..09).
+- Help in context: "?" popovers on inspector sections, Problems and IPAM, ⓘ explanations on networking fields, a "Why?" for every validation rule, tips, a first-run tour (Help → Take the Tour) and empty states with an action (FR-UX-10..13).
+- An access point's radio can serve several wireless clients, and a patch-panel port can take a front and a rear cable. The generic access point and laptop templates have radios (Dot11Radio).
+- `none` is a valid allowed-VLAN list for a trunk that carries no VLANs.
 
 ### Changed
 
 - Help → Documentation opens the documentation site instead of the README.
 - The mark on the welcome screen, in the About dialog and in the toolbar is drawn from the brand master for its size.
+- LineWise opens in dark mode. Light and "follow system" are still in Preferences; a theme you already chose is kept (FR-UX-16).
+- Everything that reacts to the pointer shows the hand cursor, including devices, links and connection handles on the canvas, and rows that tint on hover are clickable all over (FR-UX-14).
+- Motion: controls, menus, dialogs, panels and toasts ease in and back out, and canvas hover feedback fades out; nothing animates under reduced motion (FR-UX-01..03, FR-UX-15).
+- IPv4 addresses must be four decimal numbers. Short (`10.1`), hex and zero-padded (`192.168.010.001`) forms were accepted and silently rewritten, so `192.168.010.001` became 192.168.8.1.
+- Validation (FR-VAL-01):
+  - A subnet with no VLAN and no gateway is a parent block in the IP plan and may hold smaller subnets (VAL-004).
+  - Port-channel members may go to two neighbors that are linked to each other, an MLAG, vPC or stack pair (VAL-012).
+  - Two negotiating ends of different speeds are no longer reported. Full duplex against auto is, because the auto end falls back to half (VAL-011).
+  - Point-to-point subnets (/30 and smaller) are no longer reported as full, and utilization counts only addresses in the subnet's VRF (VAL-018).
+  - Loopback, multicast and reserved IPv4 addresses on an interface are reported (VAL-003).
+- Management interfaces keep the vendor's spelling: Arista and ASA `Management1`, NX-OS `mgmt0`.
 
 ### Fixed
 
 - The 16 and 32 px app icons were the full mark scaled down and blurred; they now use the small master.
+- Import (FR-IMP-01..04):
+  - `show interfaces status` lost speed and duplex for `a-full a-1000`, because those columns are right-aligned.
+  - `show vlan brief` imported an IOS access port with a voice VLAN as a trunk.
+  - `show etherchannel summary` dropped members that wrap onto the next line.
+  - In a running-config, banner text was read as configuration, `switchport trunk allowed vlan none` became all VLANs, and NX-OS `channel-group … force mode active` became mode `on`.
+  - LLDP neighbors that send an ifIndex or MAC address as their Port ID (Junos, hosts) now use the Port Description.
+- IPv6: `2001:db8::1` and `2001:0db8:0:0::1` are the same address (VAL-001); link-local addresses are not duplicates across links (VAL-001); an IPv6 gateway, or a link-local one, held by an interface counts as owned (VAL-014); a /127 has two usable addresses (RFC 6164).
+- The point-to-point helper found no free subnet when the pool itself was in the IP plan.
+- VAL-012 compared allowed VLAN lists as text (`10-12` against `10,11,12`).
+- Starter diagrams: Small office cabled the firewall to the switch's SFP port; Collapsed-core campus had no trunks, management VLAN or access-switch addresses. The generic modem template is named for its two ports.
+
+### Security
+
+- Plain-text HSRP, VRRP and GLBP keys in an imported running-config were shown in the import dialog's list of lines not understood. They are now dropped like other secrets (FR-IMP-25). They never reached a saved file.
+- Dependencies updated for published advisories: zip, rustls-webpki, webpki-root-certs, url, cookie and serde_json (Rust), and DOMPurify, Zod, undici and fast-uri (npm).
 
 ## [0.9.0-beta] - 2026-10-11
 

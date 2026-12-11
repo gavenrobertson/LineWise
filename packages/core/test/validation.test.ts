@@ -129,13 +129,19 @@ describe('addressing rules', () => {
     expect(t.ids('VAL-003')).toHaveLength(0);
   });
 
-  it('VAL-004 overlapping subnets', () => {
+  it('VAL-004 overlapping subnets; a parent block (no VLAN, no gateway) may hold smaller ones', () => {
     const t = pair();
-    t.ed.execute(upsertSubnet({ cidr: '10.1.0.0/16' }));
+    const parent = t.ed.execute(upsertSubnet({ cidr: '10.1.0.0/16' }));
     t.ed.execute(upsertSubnet({ cidr: '10.2.0.0/24' }));
+    t.ed.execute(upsertSubnet({ cidr: '10.1.5.0/24', gatewayIp: '10.1.5.1' }));
     expect(t.ids('VAL-004')).toHaveLength(0);
-    t.ed.execute(upsertSubnet({ cidr: '10.1.5.0/24' }));
-    expect(t.ids('VAL-004')).toHaveLength(1);
+    // Once the outer block is a real subnet (it has a gateway), the two overlap.
+    const parentId = t.ed.doc.subnets.find((s) => s.cidr === '10.1.0.0/16')?.id as string;
+    void parent;
+    t.ed.execute(upsertSubnet({ id: parentId, cidr: '10.1.0.0/16', gatewayIp: '10.1.0.1' }));
+    expect(t.ids('VAL-004')[0]?.message).toMatch(/10.1.0.0\/16 and 10.1.5.0\/24 overlap/);
+    t.ed.execute(upsertSubnet({ cidr: '10.2.0.0/24' }));
+    expect(t.ids('VAL-004').map((i) => i.message)).toContain('Subnet 10.2.0.0/24 is defined twice');
   });
 
   it('VAL-014 gateway outside subnet or unowned', () => {
@@ -149,13 +155,59 @@ describe('addressing rules', () => {
     expect(t.ids('VAL-014')).toHaveLength(0);
   });
 
-  it('VAL-018 subnet utilization', () => {
+  it('VAL-018 subnet utilization, skipping point-to-point subnets and other VRFs', () => {
     const t = pair();
     t.ed.execute(upsertSubnet({ cidr: '10.7.0.0/30' }));
     t.ed.execute(assignIp(t.a, t.ia, '10.7.0.1', 30));
-    expect(t.ids('VAL-018')).toHaveLength(0);
     t.ed.execute(assignIp(t.b, t.ib, '10.7.0.2', 30));
-    expect(t.ids('VAL-018')[0]?.message).toMatch(/100% utilized/);
+    expect(t.ids('VAL-018')).toHaveLength(0); // a full /30 is the design
+    t.ed.execute(upsertSubnet({ cidr: '10.8.0.0/29' }));
+    const six = ['10.8.0.1', '10.8.0.2', '10.8.0.3', '10.8.0.4', '10.8.0.5', '10.8.0.6'];
+    t.setA({ ipv4: six.slice(0, 3).map((address, k) => ({ address, prefix: 29, secondary: k > 0 })) });
+    t.setB({ ipv4: six.slice(3).map((address, k) => ({ address, prefix: 29, secondary: k > 0 })) });
+    expect(t.ids('VAL-018')[0]?.message).toMatch(/10.8.0.0\/29 is 100% utilized/);
+    t.setB({ vrfId: 'other-vrf' });
+    expect(t.ids('VAL-018')).toHaveLength(0);
+  });
+
+  it('VAL-001 compares IPv6 spellings and ignores link-local addresses', () => {
+    const t = pair();
+    t.setA({ ipv6: [{ address: '2001:db8::1', prefix: 64, secondary: false }] });
+    t.setB({ ipv6: [{ address: '2001:0DB8:0:0::1', prefix: 64, secondary: false }] });
+    expect(t.ids('VAL-001')).toHaveLength(1);
+    t.setA({ ipv6: [{ address: 'fe80::1', prefix: 64, secondary: false }] });
+    t.setB({ ipv6: [{ address: 'fe80::1', prefix: 64, secondary: false }] });
+    expect(t.ids('VAL-001')).toHaveLength(0);
+  });
+
+  it('VAL-003 flags loopback and multicast addresses on an interface', () => {
+    const t = pair();
+    t.ed.execute(assignIp(t.a, t.ia, '127.0.0.1', 8));
+    t.ed.execute(assignIp(t.b, t.ib, '224.0.0.5', 24));
+    expect(t.ids('VAL-003').map((i) => i.message)).toEqual([
+      expect.stringMatching(/loopback address/),
+      expect.stringMatching(/multicast address/),
+    ]);
+  });
+
+  it('VAL-002 names a prefix-length mismatch as such', () => {
+    const t = pair();
+    t.ed.execute(assignIp(t.a, t.ia, '10.0.12.1', 24));
+    t.ed.execute(assignIp(t.b, t.ib, '10.0.12.2', 25));
+    expect(t.ids('VAL-002')[0]?.message).toMatch(/use different prefix lengths/);
+  });
+
+  it('VAL-014 accepts an IPv6 gateway held by an interface, including a link-local one', () => {
+    const t = pair();
+    t.ed.execute(upsertSubnet({ cidr: '2001:db8:1::/64', gatewayIp: '2001:db8:1::1' }));
+    expect(t.ids('VAL-014')[0]?.message).toMatch(/No interface owns/);
+    t.setA({ ipv6: [{ address: '2001:DB8:1:0::1', prefix: 64, secondary: false }] });
+    expect(t.ids('VAL-014')).toHaveLength(0);
+    const sub = t.ed.doc.subnets[0]?.id as string;
+    t.ed.execute(upsertSubnet({ id: sub, cidr: '2001:db8:1::/64', gatewayIp: 'fe80::1' }));
+    expect(t.ids('VAL-014')[0]?.message).toMatch(/No interface owns/);
+    t.setA({ ipv6: [{ address: 'fe80::1', prefix: 64, secondary: false }] });
+    expect(t.ids('VAL-014')).toHaveLength(0);
   });
 });
 
@@ -236,6 +288,47 @@ describe('layer 2 rules', () => {
       .map((l) => l.endpointA.interfaceId);
     t.ed.execute(createPortChannel(t.a, 2, used));
     expect(t.ids('VAL-012')[0]?.message).toMatch(/2 different neighbors/);
+    // Once the two neighbors are linked to each other they are an MLAG/vPC pair.
+    t.ed.execute(connect({ deviceId: t.b }, { deviceId: c.deviceId }));
+    expect(t.ids('VAL-012')).toHaveLength(0);
+  });
+
+  it('VAL-012 compares allowed VLANs as sets, not text', () => {
+    const t = pair('l2-switch', 'l2-switch');
+    const sw = t.ed.doc.devices.find((d) => d.id === t.a);
+    const members = sw?.interfaces.slice(0, 2).map((i) => i.id) as string[];
+    t.ed.execute(connect({ deviceId: t.a }, { deviceId: t.b }));
+    t.ed.execute(createPortChannel(t.a, 1, members));
+    t.ed.execute(updateInterface(t.a, members[0] as string, { mode: 'trunk', allowedVlans: '10-12' }));
+    t.ed.execute(updateInterface(t.a, members[1] as string, { mode: 'trunk', allowedVlans: '10,11,12' }));
+    expect(t.ids('VAL-012')).toHaveLength(0);
+  });
+
+  it('VAL-005 allows many wireless clients on one radio and front plus rear on a patch-panel port', () => {
+    const t = pair('l2-switch', 'l2-switch');
+    const c = addDevice({
+      role: 'l2-switch',
+      pageId: t.pageId,
+      position: { x: 0, y: 0 },
+      template: switchTemplate,
+    });
+    t.ed.execute(c);
+    const radio = t.ed.doc.devices.find((d) => d.id === t.a)?.interfaces[5]?.id as string;
+    t.ed.execute(connect({ deviceId: t.a, interfaceId: radio }, { deviceId: t.b }, 'wireless'));
+    t.ed.execute(connect({ deviceId: t.a, interfaceId: radio }, { deviceId: c.deviceId }, 'wireless'));
+    expect(t.ids('VAL-005')).toHaveLength(0);
+    // A switch port takes one cable; a patch-panel port takes a front and a rear one.
+    const port = t.ed.doc.devices.find((d) => d.id === t.b)?.interfaces[6]?.id as string;
+    t.ed.execute(connect({ deviceId: t.b, interfaceId: port }, { deviceId: t.a }));
+    expect(() =>
+      t.ed.execute(connect({ deviceId: t.b, interfaceId: port }, { deviceId: c.deviceId })),
+    ).toThrow(/already linked/);
+    t.ed.execute(updateDevices([t.b], { role: 'patch-panel' }));
+    t.ed.execute(connect({ deviceId: t.b, interfaceId: port }, { deviceId: c.deviceId }));
+    expect(t.ids('VAL-005')).toHaveLength(0);
+    expect(() => t.ed.execute(connect({ deviceId: t.b, interfaceId: port }, { deviceId: t.a }))).toThrow(
+      /already linked/,
+    );
   });
 
   it('VAL-013 missing VLAN with a create fix', () => {
@@ -277,6 +370,19 @@ describe('physical and inventory rules', () => {
     t.setA({ speedMbps: 100, duplex: 'full' });
     t.setB({ duplex: 'half' });
     expect(t.ids('VAL-011')[0]?.message).toMatch(/speed 100 vs 1000.*duplex full vs half/);
+  });
+
+  it('VAL-011 lets negotiating ends of different speeds agree, and flags full against auto', () => {
+    const t = pair();
+    t.setA({ speedMbps: 100, duplex: 'auto' });
+    t.setB({ speedMbps: 1000, duplex: 'auto' });
+    expect(t.ids('VAL-011')).toHaveLength(0); // Fa to Gi negotiates 100 Mb/s
+    t.setA({ speedMbps: 100, duplex: 'full' });
+    expect(t.ids('VAL-011')[0]?.message).toMatch(/duplex full vs auto \(the auto end falls back to half\)/);
+    expect(t.ids('VAL-011')[0]?.message).not.toMatch(/speed/); // the Gi end can run at 100
+    t.setA({ speedMbps: 1000, duplex: 'full' });
+    t.setB({ speedMbps: 100, duplex: 'auto' });
+    expect(t.ids('VAL-011')[0]?.message).toMatch(/speed 1000 vs 100/); // the Fa end cannot
   });
 
   it('VAL-015 FHRP consistency', () => {

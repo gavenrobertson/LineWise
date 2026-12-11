@@ -69,7 +69,9 @@ const CISCO: InterfaceKind[] = [
   { full: 'Vlan', short: 'Vl', type: 'vlan', aliases: ['vlan', 'vl', 'v'] },
   { full: 'Tunnel', short: 'Tu', type: 'tunnel', aliases: ['tunnel', 'tu'] },
   { full: 'Serial', short: 'Se', type: 'serial', aliases: ['serial', 'se', 's'], media: 'copper' },
-  { full: 'mgmt', short: 'mgmt', type: 'management', aliases: ['mgmt', 'management', 'ma'] },
+  { full: 'mgmt', short: 'mgmt', type: 'management', aliases: ['mgmt'] },
+  // Arista EOS and ASA write "Management1" / "Management0/0"; NX-OS writes "mgmt0".
+  { full: 'Management', short: 'Ma', type: 'management', aliases: ['management', 'ma'] },
   { full: 'Dot11Radio', short: 'Do', type: 'wireless', aliases: ['dot11radio', 'do'] },
 ];
 
@@ -193,11 +195,11 @@ export function compareInterfaceNames(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
-/** Parse a VLAN list ("1-10,20, 30-32") into a sorted array of unique VLAN IDs. Throws on invalid input. */
+/** Parse a VLAN list ("1-10,20, 30-32", "all" or "none") into a sorted array of unique VLAN IDs. Throws on invalid input. */
 export function parseVlanList(spec: string): number[] {
   const set = new Set<number>();
   const s = spec.trim();
-  if (!s) return [];
+  if (!s || /^none$/i.test(s)) return [];
   if (/^all$/i.test(s)) {
     for (let i = 1; i <= 4094; i++) set.add(i);
     return [...set];

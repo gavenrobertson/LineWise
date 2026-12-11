@@ -64,10 +64,7 @@ export function parseInterfacesStatus(text: string, opts: ParseOptions = {}): Pa
     return r;
   }
   const header = lines[hIdx] ?? '';
-  const [cPort = 0, cName = 0, cStatus = 0, cVlan = 0, cDuplex = 0, cSpeed = 0, cType = -1] = columns(
-    header,
-    ['Port', 'Name', 'Status', 'Vlan', 'Duplex', 'Speed', 'Type'],
-  );
+  const [cPort = 0, cName = 0, cStatus = 0] = columns(header, ['Port', 'Name', 'Status']);
   for (let idx = hIdx + 1; idx < lines.length; idx++) {
     const raw = lines[idx] ?? '';
     if (!raw.trim() || /^-+/.test(raw.trim()) || /^[\w.-]+[#>]/.test(raw.trim())) continue;
@@ -79,20 +76,26 @@ export function parseInterfacesStatus(text: string, opts: ParseOptions = {}): Pa
     const i = getOrAddInterface(dev, port);
     const name = raw.slice(cName, cStatus).trim();
     if (name) i.description = name;
-    const status = raw.slice(cStatus, cVlan).trim().toLowerCase();
+    // Status, Vlan, Duplex and Speed are single words; Duplex and Speed are right-aligned and may
+    // start left of their headings ("a-full a-1000"), so they are read as words, not by column.
+    const [statusRaw = '', vlanRaw = '', duplexRaw = '', speedRaw = '', ...typeWords] = raw
+      .slice(cStatus)
+      .trim()
+      .split(/\s+/);
+    const status = statusRaw.toLowerCase();
     i.enabled = status !== 'disabled' && status !== 'err-disabled' && status !== 'sfpabsent';
-    const vlan = raw.slice(cVlan, cDuplex).trim().toLowerCase();
+    const vlan = vlanRaw.toLowerCase();
     if (/^\d+$/.test(vlan)) {
       i.mode = 'access';
       i.accessVlan = Number(vlan);
     } else if (vlan === 'trunk') i.mode = 'trunk';
     else if (vlan === 'routed') i.mode = 'routed';
-    const duplex = raw.slice(cDuplex, cSpeed).trim().toLowerCase().replace(/^a-/, '');
+    const duplex = duplexRaw.toLowerCase().replace(/^a-/, '');
     if (duplex === 'full' || duplex === 'half') i.duplex = duplex;
-    const speed = speedFromText(raw.slice(cSpeed, cType > 0 ? cType : undefined).trim());
+    const speed = speedFromText(speedRaw);
     if (speed) i.speedMbps = speed;
-    if (cType > 0) {
-      const type = raw.slice(cType).trim();
+    if (typeWords.length) {
+      const type = typeWords.join(' ');
       if (/sfp|base-?[slez]x|lr|sr|fiber|lx|sx/i.test(type) && !/basetx|base-t|rj45/i.test(type))
         i.media = 'fiber';
       else if (/base-?t|basetx|rj45|10\/100/i.test(type)) i.media = 'copper';
@@ -144,12 +147,21 @@ export function parseVlanBrief(text: string, opts: ParseOptions = {}): ParseResu
     }
     r.unparsedLines.push({ line: idx + 1, text: l.trim() });
   });
-  // A port listed under several VLANs is a trunk (NX-OS lists trunk members per VLAN).
+  // NX-OS lists trunk members under every VLAN they carry, so there a port under several VLANs is a
+  // trunk. IOS leaves trunks out: a port under two VLANs is an access port with a voice VLAN, and the
+  // output does not say which is which.
+  // NX-OS writes "Eth1/1"; IOS on Unix (IOL, CML) writes "Et0/1".
+  const nxos = /\bEth\d+\/\d+/.test(text);
   for (const [name, vlans] of membership) {
     const i = getOrAddInterface(dev, name);
-    if (vlans.length > 1) {
+    if (vlans.length > 1 && nxos) {
       i.mode = 'trunk';
       i.allowedVlans = formatVlanList(vlans);
+    } else if (vlans.length > 1) {
+      i.mode = 'access';
+      r.warnings.push(
+        `${name} is in VLANs ${vlans.join(' and ')} (data and voice); its access VLAN was not set. Import the running-config for it.`,
+      );
     } else {
       i.mode = 'access';
       i.accessVlan = vlans[0] as number;
@@ -162,10 +174,30 @@ export function parseVlanBrief(text: string, opts: ParseOptions = {}): ParseResu
 export function parseEtherchannelSummary(text: string, opts: ParseOptions = {}): ParseResult {
   const lines = splitLines(text);
   const { r, dev } = start('etherchannel-summary', lines, opts);
+  const MEMBER = /^([A-Za-z][\w/.-]*\d)\(\w+\)$/;
+  let group: { number: number; proto: string } | undefined;
+  const addMembers = (words: string[], g: { number: number; proto: string }) => {
+    for (const tok of words) {
+      const pm = MEMBER.exec(tok);
+      if (!pm) continue;
+      const i = getOrAddInterface(dev, pm[1] ?? '');
+      i.channelGroup = {
+        number: g.number,
+        mode: g.proto === 'LACP' ? 'lacp-active' : g.proto === 'PAGP' ? 'pagp' : 'on',
+      };
+    }
+  };
   lines.forEach((raw, idx) => {
     const l = raw.trim();
+    const words = l.split(/\s+/).filter(Boolean);
+    // Members that do not fit on the group's line continue, indented, on the next ones.
+    if (group && /^\s/.test(raw) && words.length && words.every((w) => MEMBER.test(w))) {
+      addMembers(words, group);
+      return;
+    }
     const m = /^(\d+)\s+(Po\d+)\(\w+\)\s+(?:Eth\s+)?(LACP|PAgP|NONE|-)\s+(.*)$/i.exec(l);
     if (!m) {
+      group = undefined;
       if (
         l &&
         !/^(Flags|Group|Number|-|\+|[A-Z] - |\w+ - |[\w.-]+[#>])/i.test(l) &&
@@ -175,14 +207,9 @@ export function parseEtherchannelSummary(text: string, opts: ParseOptions = {}):
       return;
     }
     const number = Number(m[1]);
-    const proto = (m[3] ?? '').toUpperCase();
+    group = { number, proto: (m[3] ?? '').toUpperCase() };
     getOrAddInterface(dev, m[2] ?? `Po${number}`);
-    for (const tok of (m[4] ?? '').split(/\s+/).filter(Boolean)) {
-      const pm = /^([A-Za-z][\w/.-]*\d)\(\w+\)$/.exec(tok);
-      if (!pm) continue;
-      const i = getOrAddInterface(dev, pm[1] ?? '');
-      i.channelGroup = { number, mode: proto === 'LACP' ? 'lacp-active' : proto === 'PAGP' ? 'pagp' : 'on' };
-    }
+    addMembers((m[4] ?? '').split(/\s+/).filter(Boolean), group);
   });
   r.devices = [dev];
   return r;

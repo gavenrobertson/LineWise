@@ -8,8 +8,11 @@
 import { batch, assignIp, updateInterface, upsertVlan } from './commands.ts';
 import type { Command } from './history.ts';
 import {
+  canonicalIp,
   cidrContains,
   cidrsOverlap,
+  ipv4Misuse,
+  isLinkLocalIp,
   isNetworkOrBroadcast,
   isValidCidr,
   isValidIp,
@@ -19,7 +22,7 @@ import {
 } from './ip.ts';
 import { formatVlanList, parseVlanList } from './naming.ts';
 import { resolveLinks, type LinkEnds } from './selectors.ts';
-import type { Device, Interface, NetworkDocument } from './schema.ts';
+import type { Device, Interface, NetworkDocument, Subnet } from './schema.ts';
 import { isPhysical } from './document.ts';
 
 export type Severity = 'error' | 'warning' | 'info';
@@ -87,8 +90,10 @@ export function buildContext(doc: NetworkDocument): RuleContext {
   const linkOf = new Map<string, LinkEnds>();
   for (const e of ends) {
     for (const i of [e.a.iface.id, e.b.iface.id]) {
-      // Only physical links count toward "one link per interface" (VAL-005).
-      if (e.link.medium !== 'virtual') linkCount.set(i, (linkCount.get(i) ?? 0) + 1);
+      // Only cabled links count toward "one link per interface" (VAL-005): virtual links share a
+      // tunnel or sub-interface, and a radio serves many wireless clients.
+      if (e.link.medium !== 'virtual' && e.link.medium !== 'wireless')
+        linkCount.set(i, (linkCount.get(i) ?? 0) + 1);
       linkOf.set(i, e);
     }
   }
@@ -192,14 +197,15 @@ registerRule({
   severity: 'error',
   title: 'Duplicate IP address',
   why: 'Two interfaces with the same address in one VRF fight over it: traffic goes to whichever answers ARP last.',
-  fix: 'Give one interface another address, or put the two in different VRFs if that is the design.',
+  fix: 'Give one interface another address, or put the two in different VRFs if that is the design. An anycast address shared on purpose can be suppressed.',
   run: (ctx) => {
     const seen = new Map<string, Interface[]>();
     for (const d of ctx.doc.devices) {
       for (const i of d.interfaces) {
         for (const a of [...i.ipv4, ...i.ipv6]) {
-          if (!isValidIp(a.address)) continue;
-          const key = `${i.vrfId ?? 'global'}|${a.address.toLowerCase()}`;
+          // IPv6 link-local addresses only need to be unique on their own link.
+          if (!isValidIp(a.address) || isLinkLocalIp(a.address)) continue;
+          const key = `${i.vrfId ?? 'global'}|${canonicalIp(a.address)}`;
           seen.set(key, [...(seen.get(key) ?? []), i]);
         }
       }
@@ -257,9 +263,14 @@ registerRule({
       } catch {
         // invalid prefix: VAL-003 reports it
       }
+      const samePrefixElsewhere =
+        a.prefix !== b.prefix &&
+        sameSubnet(a.address, Math.min(a.prefix, b.prefix), b.address, Math.min(a.prefix, b.prefix));
       return [
         {
-          message: `${name(ctx, e.a.iface)} (${a.address}/${a.prefix}) and ${name(ctx, e.b.iface)} (${b.address}/${b.prefix}) are not in the same subnet`,
+          message: samePrefixElsewhere
+            ? `${name(ctx, e.a.iface)} (${a.address}/${a.prefix}) and ${name(ctx, e.b.iface)} (${b.address}/${b.prefix}) use different prefix lengths`
+            : `${name(ctx, e.a.iface)} (${a.address}/${a.prefix}) and ${name(ctx, e.b.iface)} (${b.address}/${b.prefix}) are not in the same subnet`,
           objectIds: [e.link.id, e.a.iface.id, e.b.iface.id],
           fixes,
         },
@@ -271,7 +282,7 @@ registerRule({
   id: 'VAL-003',
   severity: 'error',
   title: 'Invalid interface address',
-  why: "A malformed address, or a subnet's network or broadcast address, cannot be configured on an interface.",
+  why: "A malformed address, a subnet's network or broadcast address, or a loopback, multicast or reserved address cannot be configured on an interface.",
   fix: 'Correct the address or the prefix length in the interface table.',
   run: (ctx) => {
     const out: Omit<Issue, 'ruleId' | 'severity'>[] = [];
@@ -281,6 +292,12 @@ registerRule({
           if (!isValidIp(a.address) || a.address.includes(':') || a.prefix > 32) {
             out.push({
               message: `${name(ctx, i)} has an invalid IPv4 address ${a.address}/${a.prefix}`,
+              objectIds: [i.id],
+              fixes: [],
+            });
+          } else if (ipv4Misuse(a.address) && !(i.type === 'loopback' && a.address.startsWith('127.'))) {
+            out.push({
+              message: `${name(ctx, i)} uses ${a.address}, ${ipv4Misuse(a.address)}`,
               objectIds: [i.id],
               fixes: [],
             });
@@ -311,23 +328,32 @@ registerRule({
   id: 'VAL-004',
   severity: 'error',
   title: 'Overlapping subnets',
-  why: 'Overlapping subnets in one VRF make routing ambiguous, so some hosts become unreachable.',
+  why: 'Overlapping subnets in one VRF make routing ambiguous, so some hosts become unreachable. A block with no VLAN and no gateway is a parent block in the plan, and may hold smaller subnets.',
   fix: 'Shrink or move one of the subnets, or put it in another VRF.',
   run: (ctx) => {
     const subs = ctx.doc.subnets.filter((s) => isValidCidr(s.cidr));
     const out: Omit<Issue, 'ruleId' | 'severity'>[] = [];
+    // A subnet with no VLAN and no gateway is a parent block of the plan (what the VLSM planner
+    // splits), so it may contain smaller subnets.
+    const isParentBlock = (s: Subnet) => !s.vlanId && !s.gatewayIp.trim();
     for (let i = 0; i < subs.length; i++) {
       for (let j = i + 1; j < subs.length; j++) {
         const a = subs[i];
         const b = subs[j];
         if (!a || !b || (a.vrfId ?? '') !== (b.vrfId ?? '')) continue;
-        if (cidrsOverlap(parseCidr(a.cidr), parseCidr(b.cidr))) {
-          out.push({
-            message: `Subnets ${a.cidr} and ${b.cidr} overlap`,
-            objectIds: [a.id, b.id],
-            fixes: [],
-          });
-        }
+        const ca = parseCidr(a.cidr);
+        const cb = parseCidr(b.cidr);
+        if (!cidrsOverlap(ca, cb)) continue;
+        const outer = ca.prefix < cb.prefix ? a : cb.prefix < ca.prefix ? b : undefined;
+        if (outer && isParentBlock(outer)) continue;
+        out.push({
+          message:
+            ca.prefix === cb.prefix
+              ? `Subnet ${a.cidr} is defined twice`
+              : `Subnets ${a.cidr} and ${b.cidr} overlap`,
+          objectIds: [a.id, b.id],
+          fixes: [],
+        });
       }
     }
     return out;
@@ -345,6 +371,8 @@ registerRule({
     for (const [ifaceId, count] of ctx.linkCount) {
       if (count < 2) continue;
       const d = ctx.deviceOf.get(ifaceId);
+      // A patch-panel port has a front and a rear cable.
+      if (d?.role === 'patch-panel' && count === 2) continue;
       const i = d?.interfaces.find((x) => x.id === ifaceId);
       if (!i) continue;
       const links = ctx.ends
@@ -503,17 +531,27 @@ registerRule({
   id: 'VAL-011',
   severity: 'warning',
   title: 'Speed or duplex mismatch',
-  why: 'A speed or duplex mismatch gives a link that is up but slow and loses packets.',
+  why: 'A duplex mismatch keeps the link up but slow, with late collisions and CRC errors. When one end is set to full duplex and the other negotiates, the negotiating end falls back to half duplex. A speed mismatch keeps the link down.',
   fix: 'Set both ends to the same speed and duplex, or both to auto.',
   run: (ctx) =>
     ctx.ends.flatMap((e) => {
       const a = e.a.iface;
       const b = e.b.iface;
       const problems: string[] = [];
-      if (a.speedMbps && b.speedMbps && a.speedMbps !== b.speedMbps)
-        problems.push(`speed ${a.speedMbps} vs ${b.speedMbps} Mb/s`);
-      if (a.duplex !== 'auto' && b.duplex !== 'auto' && a.duplex !== b.duplex)
-        problems.push(`duplex ${a.duplex} vs ${b.duplex}`);
+      // Two negotiating ends agree on their best common speed, so port speeds alone mean nothing.
+      // A fixed end's speed must be one the other end supports.
+      const fixedA = a.duplex !== 'auto';
+      const fixedB = b.duplex !== 'auto';
+      if (a.speedMbps && b.speedMbps && a.speedMbps !== b.speedMbps) {
+        const down =
+          (fixedA && fixedB) ||
+          (fixedA && a.speedMbps > b.speedMbps) ||
+          (fixedB && b.speedMbps > a.speedMbps);
+        if (down) problems.push(`speed ${a.speedMbps} vs ${b.speedMbps} Mb/s`);
+      }
+      if (fixedA && fixedB && a.duplex !== b.duplex) problems.push(`duplex ${a.duplex} vs ${b.duplex}`);
+      else if ((a.duplex === 'full' && !fixedB) || (b.duplex === 'full' && !fixedA))
+        problems.push(`duplex ${a.duplex} vs ${b.duplex} (the auto end falls back to half)`);
       if (!problems.length) return [];
       return [
         {
@@ -529,7 +567,7 @@ registerRule({
   id: 'VAL-012',
   severity: 'warning',
   title: 'Inconsistent port-channel members',
-  why: 'Members of a port-channel must match in speed, mode and VLANs, or the odd ones are suspended from the bundle.',
+  why: 'Members of a port-channel must match in speed, mode and VLANs, or the odd ones are suspended from the bundle. Members may go to two neighbors only when those two are linked as an MLAG, vPC or stack pair.',
   fix: 'Give every member the same settings, or take the odd one out of the port-channel.',
   run: (ctx) =>
     ctx.doc.portChannels.flatMap((pc) => {
@@ -537,8 +575,12 @@ registerRule({
       if (!dev) return [];
       const members = dev.interfaces.filter((i) => pc.memberInterfaceIds.includes(i.id));
       if (members.length < 2) return [];
+      const allowed = (i: Interface) => {
+        const s = allowedSet(i);
+        return s === null ? 'all' : formatVlanList(s);
+      };
       const sig = (i: Interface) =>
-        [i.mode, i.accessVlan ?? '', i.nativeVlan ?? '', i.allowedVlans, i.speedMbps ?? ''].join('|');
+        [i.mode, i.accessVlan ?? '', i.nativeVlan ?? '', allowed(i), i.speedMbps ?? ''].join('|');
       const problems: string[] = [];
       if (new Set(members.map(sig)).size > 1) problems.push('member settings differ (mode, VLANs or speed)');
       const neighbors = new Set(
@@ -548,7 +590,16 @@ registerRule({
           return [e.a.iface.id === i.id ? e.b.device.id : e.a.device.id];
         }),
       );
-      if (neighbors.size > 1) problems.push(`members connect to ${neighbors.size} different neighbors`);
+      // Two neighbors joined by their own link are an MLAG, vPC or stack pair: a supported design.
+      const [n1, n2] = [...neighbors];
+      const pair =
+        neighbors.size === 2 &&
+        ctx.ends.some(
+          (e) =>
+            (e.a.device.id === n1 && e.b.device.id === n2) || (e.a.device.id === n2 && e.b.device.id === n1),
+        );
+      if (neighbors.size > 1 && !pair)
+        problems.push(`members connect to ${neighbors.size} different neighbors`);
       if (!problems.length) return [];
       return [
         {
@@ -612,17 +663,19 @@ registerRule({
     const owned = new Set<string>();
     for (const d of ctx.doc.devices)
       for (const i of d.interfaces) {
-        for (const a of i.ipv4) owned.add(a.address);
-        if (i.fhrp?.vip) owned.add(i.fhrp.vip);
+        for (const a of [...i.ipv4, ...i.ipv6]) owned.add(canonicalIp(a.address));
+        if (i.fhrp?.vip) owned.add(canonicalIp(i.fhrp.vip));
       }
     return ctx.doc.subnets.flatMap((s) => {
       if (!s.gatewayIp || !isValidCidr(s.cidr)) return [];
-      if (!isValidIp(s.gatewayIp) || !cidrContains(parseCidr(s.cidr), s.gatewayIp)) {
+      // IPv6 hosts commonly use the router's link-local address (fe80::1) as their gateway.
+      const linkLocalV6 = isLinkLocalIp(s.gatewayIp) && parseCidr(s.cidr).family === 6;
+      if (!isValidIp(s.gatewayIp) || (!linkLocalV6 && !cidrContains(parseCidr(s.cidr), s.gatewayIp))) {
         return [
           { message: `Gateway ${s.gatewayIp} is outside subnet ${s.cidr}`, objectIds: [s.id], fixes: [] },
         ];
       }
-      if (!owned.has(s.gatewayIp)) {
+      if (!owned.has(canonicalIp(s.gatewayIp))) {
         return [
           { message: `No interface owns gateway ${s.gatewayIp} for ${s.cidr}`, objectIds: [s.id], fixes: [] },
         ];
@@ -659,7 +712,9 @@ registerRule({
       const problems: string[] = [];
       if (vips.size > 1) problems.push(`virtual IPs differ (${[...vips].join(', ')})`);
       if (nums.size > 1) problems.push(`protocol/group differ (${[...nums].join(', ')})`);
-      if (p && first.fhrp.vip && !sameSubnet(first.fhrp.vip, p.prefix, p.address, p.prefix))
+      if (first.fhrp.vip && !isValidIp(first.fhrp.vip))
+        problems.push(`virtual IP ${first.fhrp.vip} is not a valid address`);
+      else if (p && first.fhrp.vip && !sameSubnet(first.fhrp.vip, p.prefix, p.address, p.prefix))
         problems.push(`virtual IP ${first.fhrp.vip} is outside the subnet`);
       if (problems.length)
         out.push({
@@ -715,13 +770,20 @@ registerRule({
   id: 'VAL-018',
   severity: 'info',
   title: 'Subnet over 90% utilized',
-  why: 'A subnet that is almost full leaves little room for new hosts.',
+  why: 'A subnet that is almost full leaves little room for new hosts. Point-to-point subnets (/30 and smaller) are full by design and are not checked.',
   fix: 'Plan a larger subnet, or move some hosts to another one.',
   run: (ctx) => {
-    const addrs = ctx.doc.devices.flatMap((d) => d.interfaces.flatMap((i) => i.ipv4.map((a) => a.address)));
+    const addrsIn = (vrfId: string | undefined) =>
+      ctx.doc.devices.flatMap((d) =>
+        d.interfaces
+          .filter((i) => (i.vrfId ?? '') === (vrfId ?? ''))
+          .flatMap((i) => i.ipv4.map((a) => a.address)),
+      );
     return ctx.doc.subnets.flatMap((s) => {
-      if (!isValidCidr(s.cidr) || parseCidr(s.cidr).family !== 4) return [];
-      const u = utilization(s.cidr, addrs);
+      if (!isValidCidr(s.cidr)) return [];
+      const c = parseCidr(s.cidr);
+      if (c.family !== 4 || c.prefix >= 30) return [];
+      const u = utilization(s.cidr, addrsIn(s.vrfId));
       return u > 0.9
         ? [{ message: `${s.cidr} is ${Math.round(u * 100)}% utilized`, objectIds: [s.id], fixes: [] }]
         : [];

@@ -28,7 +28,7 @@ VLANs are set per interface in the [Inspector](devices.md#interfaces):
 
 - **Access** ports have an **Access VLAN** (1 when empty).
 - **Trunk** ports have **Allowed VLANs** in Cisco list syntax, such as `10,20,30-39` (empty means
-  all) and a **Native VLAN** (1 when empty).
+  all, `none` means none) and a **Native VLAN** (1 when empty).
 - **Bundle as port-channel** groups member ports. Members should have the same mode, VLANs and
   speed; validation checks this.
 

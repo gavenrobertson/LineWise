@@ -67,10 +67,13 @@ export function parsePrefix(maskOrPrefix: string): number | undefined {
 
 const SECRET_RE =
   /\b(secret|password|passwd|key-string|key\s+\d|community|authentication-key|pre-shared-key|psk|md5|encrypted|crypto\s+isakmp\s+key|tacacs-server\s+key|radius-server\s+key|key\s+7|snmp-server\s+user)\b/i;
+/** HSRP, VRRP and GLBP plain-text keys: `standby 1 authentication KEY`, NX-OS `authentication text KEY`. */
+const FHRP_AUTH_RE = /^\s*(?:(?:standby|vrrp|glbp)(?:\s+\d+)?\s+)?authentication\s+(?:text\s+)?\S+/i;
+const FHRP_LINE_RE = /^\s*(?:standby|vrrp|glbp)\b|^\s*authentication\s+text\b/i;
 
 /** Lines that may carry secrets are never kept, not even in the unparsed list (FR-IMP-25). */
 export function isSecretLine(line: string): boolean {
-  return SECRET_RE.test(line);
+  return SECRET_RE.test(line) || (FHRP_LINE_RE.test(line) && FHRP_AUTH_RE.test(line));
 }
 
 export function redact(line: string): string {

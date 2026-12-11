@@ -8,6 +8,8 @@ import {
   cidrToString,
   ipToBigInt,
   isNetworkOrBroadcast,
+  isValidCidr,
+  isValidIp,
   maskToPrefix,
   nextFreeIp,
   nextP2pSubnet,
@@ -122,6 +124,39 @@ describe('allocation [FR-NET-06, FR-NET-08]', () => {
       b: '10.255.0.1',
     });
     expect(nextP2pSubnet('10.255.0.0/30', ['10.255.0.0/30'])).toBeNull();
+    // The pool itself, or its parent block, in the IP plan does not use it up.
+    expect(nextP2pSubnet('10.255.0.0/24', ['10.255.0.0/24', '10.0.0.0/8', '10.255.0.0/30'])?.cidr).toBe(
+      '10.255.0.4/30',
+    );
+  });
+
+  it('accepts only four decimal octets for IPv4 (no short, hex or zero-padded forms)', () => {
+    for (const ok of ['10.0.0.1', '0.0.0.0', '255.255.255.255', '2001:db8::1', '::', 'fe80::1'])
+      expect(isValidIp(ok), ok).toBe(true);
+    for (const bad of [
+      '10.1',
+      '1',
+      '1.2.3',
+      '167772161',
+      '0x0a.0.0.1',
+      '192.168.010.001',
+      '10.0.0.08',
+      '256.1.1.1',
+    ])
+      expect(isValidIp(bad), bad).toBe(false);
+    expect(isValidCidr('192.168.1.010/32')).toBe(false);
+    expect(isValidCidr('172.16.1/24')).toBe(false);
+    expect(sameSubnet('192.168.10.1', 24, '192.168.10.2', 24)).toBe(true);
+  });
+
+  it('gives an IPv6 /127 two usable addresses (RFC 6164)', () => {
+    expect(subnetInfo('2001:db8::1/127')).toMatchObject({
+      hosts: 2n,
+      firstUsable: '2001:db8::',
+      lastUsable: '2001:db8::1',
+    });
+    expect(subnetInfo('2001:db8::1/128').hosts).toBe(1n);
+    expect(subnetInfo('2001:db8::/126')).toMatchObject({ hosts: 3n, firstUsable: '2001:db8::1' });
   });
 
   it('computes utilization', () => {

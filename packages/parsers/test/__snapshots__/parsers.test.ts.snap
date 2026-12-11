@@ -1281,10 +1281,12 @@ exports[`golden outputs [FR-IMP-26] > interfaces-status/01-ios.txt 1`] = `
         {
           "accessVlan": 10,
           "description": "Desk 101",
+          "duplex": "full",
           "enabled": true,
           "media": "copper",
           "mode": "access",
           "name": "GigabitEthernet1/0/1",
+          "speedMbps": 1000,
         },
         {
           "accessVlan": 10,
@@ -1441,9 +1443,11 @@ exports[`golden outputs [FR-IMP-26] > interfaces-status/05-malformed.txt 1`] = `
       "interfaces": [
         {
           "description": "Desk 9",
+          "duplex": "full",
           "enabled": true,
           "media": "copper",
           "name": "GigabitEthernet1/0/9",
+          "speedMbps": 1000,
         },
       ],
     },
