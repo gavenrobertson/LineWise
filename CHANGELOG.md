@@ -55,7 +55,7 @@ The first stable release: release engineering and documentation (milestone M6), 
 ### Security
 
 - Plain-text HSRP, VRRP and GLBP keys in an imported running-config were shown in the import dialog's list of lines not understood. They are now dropped like other secrets (FR-IMP-25). They never reached a saved file.
-- Dependencies updated for published advisories: zip, rustls-webpki and webpki-root-certs (Rust), and DOMPurify, Zod, undici and fast-uri (npm).
+- Dependencies updated for published advisories: zip, rustls-webpki, webpki-root-certs, url, cookie and serde_json (Rust), and DOMPurify, Zod, undici and fast-uri (npm).
 
 ## [0.9.0-beta] - 2026-10-11
 
