@@ -17,26 +17,29 @@ import { isSecretLine, parsePrefix, redact, speedFromText, splitLines } from './
 const IGNORED_TOP =
   /^(version|service|boot|logging|aaa|clock|no |ntp|snmp-server|banner|line|end|building configuration|current configuration|license|spanning-tree|errdisable|archive|control-plane|ip (domain|name-server|http|ssh|scp|forward-protocol|cef|route|default-gateway|dhcp|igmp|arp|tftp|ftp|source-route|classless|bootp|finger)|username|enable|crypto|platform|diagnostic|memory|redundancy|transceiver|mac |vtp|lldp|cdp|feature|system|policy-map|class-map|access-list|ip access-list|route-map|ip prefix-list|key chain|alias|cts|device-tracking|call-home|copp|hardware|vdc|rmon|track|event|multilink|login|exec|privilege|port-channel load-balance|power|udld|dot1x|radius|tacacs|file|switch \d|module|monitor|flow|object-group|ipv6 (unicast-routing|route)|interface breakout)/i;
 
+/** An empty allowed list is written `none`: in the model an empty string means all VLANs. */
+const allowedList = (vlans: number[]): string => (vlans.length ? formatVlanList(vlans) : 'none');
+
 function addAllowed(
   current: string | undefined,
   spec: string,
   mode: 'set' | 'add' | 'remove' | 'except',
 ): string {
   if (/^all$/i.test(spec)) return '';
-  if (/^none$/i.test(spec)) return '';
+  if (/^none$/i.test(spec)) return 'none';
   let next: number[];
   try {
     next = parseVlanList(spec);
   } catch {
     return current ?? '';
   }
-  if (mode === 'set') return formatVlanList(next);
+  if (mode === 'set') return allowedList(next);
   const cur =
     current && current.trim() ? parseVlanList(current) : Array.from({ length: 4094 }, (_, k) => k + 1);
-  if (mode === 'add') return formatVlanList([...cur, ...next]);
+  if (mode === 'add') return allowedList([...cur, ...next]);
   const drop = new Set(next);
-  if (mode === 'remove') return formatVlanList(cur.filter((v) => !drop.has(v)));
-  return formatVlanList(Array.from({ length: 4094 }, (_, k) => k + 1).filter((v) => !drop.has(v)));
+  if (mode === 'remove') return allowedList(cur.filter((v) => !drop.has(v)));
+  return allowedList(Array.from({ length: 4094 }, (_, k) => k + 1).filter((v) => !drop.has(v)));
 }
 
 /** Parse one interface sub-command; returns false when not understood. */
@@ -71,7 +74,7 @@ function applyInterfaceLine(i: ParsedInterface, l: string): boolean {
   else if ((m = /^ipv6 address ([0-9a-f:]+)\/(\d+)/i.exec(l)))
     (i.ipv6 ??= []).push({ address: m[1] ?? '', prefix: Number(m[2]) });
   else if ((m = /^(?:ip )?vrf (?:forwarding|member)\s+(\S+)/i.exec(l))) i.vrf = m[1];
-  else if ((m = /^channel-group (\d+)(?: mode (active|passive|on|desirable|auto))?/i.exec(l))) {
+  else if ((m = /^channel-group (\d+)(?: force)?(?: mode (active|passive|on|desirable|auto))?/i.exec(l))) {
     const mode = (m[2] ?? 'on').toLowerCase();
     i.channelGroup = {
       number: Number(m[1]),
@@ -151,6 +154,16 @@ export function parseRunningConfig(text: string, opts: ParseOptions = {}): Parse
 
   for (let idx = 0; idx < lines.length; idx++) {
     const raw = lines[idx] ?? '';
+    // A banner's body is free text up to its closing delimiter (shown as ^C, or the character given).
+    const banner = /^banner\s+\S+\s+(\^C|\S)(.*)$/i.exec(raw.trim());
+    if (banner) {
+      const delim = banner[1] ?? '^C';
+      if (!(banner[2] ?? '').includes(delim))
+        while (idx + 1 < lines.length && !(lines[idx + 1] ?? '').includes(delim)) idx++;
+      if (!(banner[2] ?? '').includes(delim)) idx++; // the closing line
+      section = 'other';
+      continue;
+    }
     if (!raw.trim() || /^\s*!/.test(raw)) {
       if (/^!\s*$/.test(raw.trim()) && !/^\s/.test(raw)) section = 'none';
       continue;

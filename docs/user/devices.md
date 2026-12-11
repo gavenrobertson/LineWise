@@ -72,7 +72,7 @@ Click an interface name to open its editor:
 | **Name**, **Enabled**, **Description** | **Enabled** off means shut down.                                                                                  |
 | **Mode**                               | **Not set**, **Access**, **Trunk** or **Routed**.                                                                 |
 | **Access VLAN**                        | Access ports only, 1 to 4094.                                                                                     |
-| **Allowed VLANs**, **Native VLAN**     | Trunks only. Allowed VLANs use Cisco list syntax, such as `10,20,30-39`; empty means all.                         |
+| **Allowed VLANs**, **Native VLAN**     | Trunks only. Allowed VLANs use Cisco list syntax, such as `10,20,30-39`; empty means all, and `none` means none.  |
 | **IPv4**, **IPv6**                     | Address with prefix, such as `10.0.0.1/24` or `2001:db8::1/64`. IPv4 also takes a mask: `10.0.0.1 255.255.255.0`. |
 | **Next free**                          | Picks the next free address from a subnet you defined. See [VLANs and IPAM](vlans-ipam.md).                       |
 | **Speed (Mb/s)**, **Duplex**, **MTU**  | Duplex is **Auto**, **Full** or **Half**.                                                                         |

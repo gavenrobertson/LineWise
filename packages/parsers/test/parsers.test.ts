@@ -9,6 +9,8 @@ import {
   parseCdp,
   parseCsv,
   parseCsvRows,
+  parseEtherchannelSummary,
+  parseInterfacesStatus,
   parseLldp,
   parseRunningConfig,
   parseText,
@@ -120,6 +122,30 @@ describe('CDP [FR-IMP-01]', () => {
 });
 
 describe('LLDP [FR-IMP-02]', () => {
+  it('uses the Port Description when the Port ID is an ifIndex or a MAC address', () => {
+    const text = [
+      'SW1#show lldp neighbors detail',
+      '------------------------------------------------',
+      'Local Intf: Gi1/0/48',
+      'Chassis id: 2c6b.f5aa.0001',
+      'Port id: 527',
+      'Port Description: ge-0/0/1',
+      'System Name: EX1',
+      '',
+      '------------------------------------------------',
+      'Local Intf: Gi1/0/47',
+      'Chassis id: 2c6b.f5aa.0002',
+      'Port id: 2c6b.f5aa.0002',
+      'Port Description: Uplink to core',
+      'System Name: HOST2',
+    ].join('\n');
+    const r = parseLldp(text);
+    expect(r.links.map((l) => [l.b.hostname, l.b.iface])).toEqual([
+      ['EX1', 'ge-0/0/1'],
+      ['HOST2', undefined],
+    ]);
+  });
+
   it('parses IOS, NX-OS and lldpctl', () => {
     expect(parseLldp(read('lldp/01-ios.txt')).links).toEqual([
       {
@@ -240,6 +266,76 @@ describe('running-config [FR-IMP-03, FR-IMP-25]', () => {
     expect(isSecretLine(' description uplink')).toBe(false);
   });
 
+  it('drops plain-text HSRP, VRRP and GLBP keys, and keeps the rest of the group', () => {
+    const cfg = [
+      'hostname R1',
+      'interface Vlan10',
+      ' ip address 10.0.10.2 255.255.255.0',
+      ' standby 10 ip 10.0.10.1',
+      ' standby 10 authentication HsrpPlain1',
+      ' standby 2 authentication text HsrpText4',
+      ' vrrp 5 authentication text VrrpPlain2',
+      ' glbp 1 authentication text GlbpPlain3',
+      'interface Vlan20',
+      ' hsrp 20',
+      '  authentication text NxosPlain5',
+      '  ip 10.0.20.1',
+      ' authentication port-control auto',
+    ].join('\n');
+    const r = parseRunningConfig(cfg);
+    const json = JSON.stringify(r);
+    for (const secret of ['HsrpPlain1', 'HsrpText4', 'VrrpPlain2', 'GlbpPlain3', 'NxosPlain5'])
+      expect(json, secret).not.toContain(secret);
+    expect(r.warnings.join(' ')).toMatch(/5 line\(s\) containing secrets/);
+    const d = r.devices[0];
+    expect(d?.interfaces.find((i) => i.name === 'Vlan10')?.fhrp).toMatchObject({
+      group: 10,
+      vip: '10.0.10.1',
+    });
+    expect(d?.interfaces.find((i) => i.name === 'Vlan20')?.fhrp).toMatchObject({
+      group: 20,
+      vip: '10.0.20.1',
+    });
+  });
+
+  it('skips banner text, which can look like configuration', () => {
+    const cfg = [
+      'hostname SW1',
+      'banner motd ^C',
+      'interface Gi9/9/9',
+      'Authorized access only',
+      '^C',
+      'banner login #Welcome#',
+      'interface Gi1/0/1',
+      ' description real',
+    ].join('\n');
+    const r = parseRunningConfig(cfg);
+    expect(r.devices[0]?.interfaces.map((i) => i.name)).toEqual(['GigabitEthernet1/0/1']);
+    expect(r.unparsedLines).toEqual([]);
+  });
+
+  it('keeps an empty allowed list empty, and reads NX-OS "force mode active" as LACP', () => {
+    const cfg = [
+      'hostname SW1',
+      'interface Gi1/0/1',
+      ' switchport mode trunk',
+      ' switchport trunk allowed vlan none',
+      'interface Gi1/0/2',
+      ' switchport mode trunk',
+      ' switchport trunk allowed vlan none',
+      ' switchport trunk allowed vlan add 50',
+      'interface Ethernet1/1',
+      ' channel-group 10 force mode active',
+    ].join('\n');
+    const d = parseRunningConfig(cfg).devices[0];
+    expect(d?.interfaces.find((i) => i.name === 'GigabitEthernet1/0/1')?.allowedVlans).toBe('none');
+    expect(d?.interfaces.find((i) => i.name === 'GigabitEthernet1/0/2')?.allowedVlans).toBe('50');
+    expect(d?.interfaces.find((i) => i.name === 'Ethernet1/1')?.channelGroup).toEqual({
+      number: 10,
+      mode: 'lacp-active',
+    });
+  });
+
   it('FR-IMP-22 reports unknown lines instead of failing', () => {
     const r = parseRunningConfig(read('running-config/05-malformed.txt'));
     expect(r.devices[0]?.hostname).toBe('BROKEN');
@@ -265,6 +361,54 @@ describe('show commands [FR-IMP-04]', () => {
       mode: 'access',
       accessVlan: 10,
     });
+  });
+
+  it('reads an IOS port under two VLANs as access with a voice VLAN, not a trunk', () => {
+    const text = [
+      'SW1#show vlan brief',
+      '',
+      'VLAN Name                             Status    Ports',
+      '---- -------------------------------- --------- -------------------------------',
+      '1    default                          active    Gi1/0/2',
+      '10   DATA                             active    Gi1/0/1',
+      '20   VOICE                            active    Gi1/0/1',
+    ].join('\n');
+    const r = parseVlanBrief(text);
+    const port = r.devices[0]?.interfaces.find((i) => i.name === 'GigabitEthernet1/0/1');
+    expect(port?.mode).toBe('access');
+    expect(port?.allowedVlans).toBeUndefined();
+    expect(r.warnings.join(' ')).toMatch(/GigabitEthernet1\/0\/1 is in VLANs 10 and 20/);
+  });
+
+  it('reads right-aligned "a-full a-1000" in show interfaces status', () => {
+    const d = parseInterfacesStatus(read('interfaces-status/01-ios.txt')).devices[0];
+    expect(d?.interfaces.find((i) => i.name === 'GigabitEthernet1/0/1')).toMatchObject({
+      duplex: 'full',
+      speedMbps: 1000,
+    });
+  });
+
+  it('keeps port-channel members that wrap onto the next line', () => {
+    const text = [
+      'SW1#show etherchannel summary',
+      'Group  Port-channel  Protocol    Ports',
+      '------+-------------+-----------+-----------------------------------------------',
+      '1      Po1(SU)         LACP      Gi1/0/1(P)  Gi1/0/2(P)  Gi1/0/3(P)',
+      '                                 Gi2/0/1(P)  Gi2/0/2(P)',
+      '2      Po2(SU)         -         Gi1/0/5(P)',
+    ].join('\n');
+    const r = parseEtherchannelSummary(text);
+    const members = (n: number) =>
+      r.devices[0]?.interfaces.filter((i) => i.channelGroup?.number === n).map((i) => i.name);
+    expect(members(1)).toEqual([
+      'GigabitEthernet1/0/1',
+      'GigabitEthernet1/0/2',
+      'GigabitEthernet1/0/3',
+      'GigabitEthernet2/0/1',
+      'GigabitEthernet2/0/2',
+    ]);
+    expect(members(2)).toEqual(['GigabitEthernet1/0/5']);
+    expect(r.unparsedLines).toEqual([]);
   });
 });
 

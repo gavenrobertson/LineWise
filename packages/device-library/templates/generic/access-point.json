@@ -1,8 +1,8 @@
 {
   "id": "generic/access-point",
-  "name": "Access point \u2013 1\u00d7GE",
+  "name": "Access point \u2013 1\u00d7GE + 2 radios",
   "vendor": "Generic",
-  "model": "Access point \u2013 1\u00d7GE",
+  "model": "Access point \u2013 1\u00d7GE + 2 radios",
   "role": "access-point",
   "rackUnits": 0,
   "generic": true,
@@ -12,6 +12,9 @@
     {
       "range": "Gi0",
       "poe": true
+    },
+    {
+      "range": "Dot11Radio0-1"
     }
   ]
 }

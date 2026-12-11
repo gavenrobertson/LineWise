@@ -340,8 +340,16 @@ function resolveEnd(d: D, end: ConnectEnd, used: Set<string>, medium: LinkMedium
       if (!virtualOk)
         throw new Error(`${chosen.name} on ${dev.hostname} is a logical interface and cannot be cabled`);
     }
-    // A multipoint tunnel (mGRE/DMVPN) legitimately has many virtual peers.
-    const multipoint = medium === 'virtual' && chosen?.type === 'tunnel';
+    // Some interfaces legitimately take more than one link: a multipoint tunnel (mGRE/DMVPN) has
+    // many virtual peers, a radio serves many wireless clients, and a patch-panel port has a front
+    // and a rear cable (VAL-005 agrees).
+    const existing = d.links.filter(
+      (l) => l.endpointA.interfaceId === end.interfaceId || l.endpointB.interfaceId === end.interfaceId,
+    );
+    const multipoint =
+      (medium === 'virtual' && chosen?.type === 'tunnel') ||
+      (medium === 'wireless' && existing.every((l) => l.medium === 'wireless')) ||
+      (dev.role === 'patch-panel' && medium !== 'wireless' && existing.length < 2);
     if (used.has(end.interfaceId) && !multipoint)
       throw new Error(`Interface already linked on ${dev.hostname}`);
     return end.interfaceId;

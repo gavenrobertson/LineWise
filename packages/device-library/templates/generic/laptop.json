@@ -12,6 +12,9 @@
     {
       "range": "Eth0",
       "speedMbps": 1000
+    },
+    {
+      "range": "Dot11Radio0"
     }
   ]
 }

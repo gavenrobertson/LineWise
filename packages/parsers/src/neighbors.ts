@@ -21,8 +21,16 @@ interface Neighbor {
   platform?: string;
   caps?: string;
   version?: string;
+  /** LLDP: Port Description, used when the Port ID is an ifIndex or a MAC address (Junos, hosts). */
+  portDesc?: string;
   start: number;
 }
+
+/** An LLDP Port ID that is an ifIndex or a MAC address names no interface. */
+const notAnInterface = (id: string) =>
+  /^\d+$/.test(id) ||
+  /^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(id) ||
+  /^(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}$/i.test(id);
 
 function finish(
   kind: 'cdp' | 'lldp',
@@ -44,6 +52,10 @@ function finish(
   };
   if (local) getDev(local);
   for (const n of neighbors) {
+    // Port Description is often free text ("Uplink to core"); use it only when it names a port.
+    if (n.remoteIface && notAnInterface(n.remoteIface))
+      n.remoteIface =
+        n.portDesc && /^[A-Za-z][\w-]*\d+(?:[/.:]\d+)*$/.test(n.portDesc) ? n.portDesc : undefined;
     if (!n.hostname) {
       r.warnings.push(`Skipped a neighbor entry near line ${n.start + 1}: no device name.`);
       continue;
@@ -185,6 +197,7 @@ export function parseLldp(text: string, opts: ParseOptions = {}): ParseResult {
     }
     consumed.add(i);
     if ((m = /^Port id\s*:\s*(\S+)/i.exec(l))) cur.remoteIface = m[1];
+    else if ((m = /^Port Description\s*:\s*(.+?)\s*$/i.exec(l))) cur.portDesc = m[1];
     else if ((m = /^System Name\s*:\s*(.+)$/i.exec(l))) cur.hostname = cleanHostname(m[1] ?? '');
     else if (/^System Description\s*:?\s*$/i.test(l)) inDesc = true;
     else if ((m = /^System Description\s*:\s*(.+)$/i.exec(l))) cur.platform ??= m[1]?.trim();

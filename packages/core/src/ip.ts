@@ -16,8 +16,34 @@ export interface Cidr {
 
 const BITS: Record<Family, number> = { 4: 32, 6: 128 };
 
+/**
+ * IPv4 must be four decimal octets without leading zeros: ipaddr.js (like inet_aton) would also
+ * take "10.1", hex and octal, so "192.168.010.001" would silently become 192.168.8.1.
+ */
 export function isValidIp(s: string): boolean {
-  return ipaddr.isValid(s.trim());
+  const t = s.trim();
+  return ipaddr.IPv4.isValidFourPartDecimal(t) || ipaddr.IPv6.isValid(t);
+}
+
+/** One spelling per address ("2001:0db8:0:0::1" and "2001:db8::1" are the same), for comparing. */
+export function canonicalIp(s: string): string {
+  return isValidIp(s) ? ipaddr.parse(s.trim()).toString() : s.trim().toLowerCase();
+}
+
+/** IPv6 link-local (fe80::/10): only unique on its own link. */
+export function isLinkLocalIp(s: string): boolean {
+  return isValidIp(s) && ipaddr.parse(s.trim()).range() === 'linkLocal';
+}
+
+/** IPv4 addresses that never belong on an interface: this-network, loopback, multicast, reserved. */
+export function ipv4Misuse(s: string): string | null {
+  if (!ipaddr.IPv4.isValidFourPartDecimal(s.trim())) return null;
+  const first = Number(s.trim().split('.')[0]);
+  if (first === 0) return 'a "this network" address (0.0.0.0/8)';
+  if (first === 127) return 'a loopback address (127.0.0.0/8)';
+  if (first >= 224 && first <= 239) return 'a multicast address (224.0.0.0/4)';
+  if (first >= 240) return 'a reserved address (240.0.0.0/4)';
+  return null;
 }
 
 export function ipFamily(s: string): Family {
@@ -107,7 +133,7 @@ export interface SubnetInfo {
   lastUsable: string | null;
   /** Total addresses in the block. */
   size: bigint;
-  /** Assignable host addresses (IPv4 /31 and /32 per RFC 3021; IPv6 all but the subnet-router anycast). */
+  /** Assignable host addresses (IPv4 /31 and /32 per RFC 3021, IPv6 /127 per RFC 6164; otherwise IPv6 all but the subnet-router anycast). */
   hosts: bigint;
   mask: string | null;
   wildcard: string | null;
@@ -134,10 +160,15 @@ export function subnetInfo(input: string): SubnetInfo {
       last = bcast - 1n;
       hosts = size - 2n;
     }
-  } else {
-    first = c.prefix === 128 ? c.network : c.network + 1n;
+  } else if (c.prefix >= 127) {
+    // /127 point-to-point links use both addresses (RFC 6164); /128 is one host.
+    first = c.network;
     last = bcast;
-    hosts = c.prefix === 128 ? 1n : size - 1n;
+    hosts = size;
+  } else {
+    first = c.network + 1n;
+    last = bcast;
+    hosts = size - 1n;
   }
   return {
     cidr: cidrToString(c),
@@ -251,7 +282,11 @@ export function nextFreeIp(
   return null;
 }
 
-/** Point-to-point pair from a pool (FR-NET-08): next free /30 (or /31) inside `pool` not overlapping `taken`. */
+/**
+ * Point-to-point pair from a pool (FR-NET-08): next free /30 (or /31) inside `pool` not overlapping
+ * `taken`. Taken blocks that hold the whole pool (the pool itself, or a parent block in the IP plan)
+ * do not count as used.
+ */
 export function nextP2pSubnet(
   pool: string,
   taken: string[],
@@ -260,7 +295,10 @@ export function nextP2pSubnet(
   const p = parseCidr(pool);
   if (p.family !== 4) throw new Error('Point-to-point helper supports IPv4 pools');
   const step = 1n << BigInt(32 - prefix);
-  const used = taken.filter(isValidCidr).map(parseCidr);
+  const used = taken
+    .filter(isValidCidr)
+    .map(parseCidr)
+    .filter((u) => !(u.family === 4 && u.prefix <= p.prefix && u.prefix < prefix && cidrsOverlap(u, p)));
   for (let n = p.network; n + step - 1n <= broadcastOf(p); n += step) {
     const cand: Cidr = { family: 4, prefix, network: n };
     if (used.some((u) => cidrsOverlap(u, cand))) continue;

@@ -28,6 +28,8 @@ describe('normalizeInterfaceName [FR-NET-03]', () => {
     ['Tu100', 'Tunnel100', 'Tu100'],
     ['Se0/0/0', 'Serial0/0/0', 'Se0/0/0'],
     ['mgmt0', 'mgmt0', 'mgmt0'],
+    ['Management1', 'Management1', 'Ma1'],
+    ['Management0/0', 'Management0/0', 'Ma0/0'],
     ['eth0', 'eth0', 'eth0'],
   ])('%s → %s (%s)', (input, full, short) => {
     const n = normalizeInterfaceName(input);
